@@ -4,9 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
 from typing import Any
 
+from agent.cargo_scoring import filter_and_rank_cargo
+from agent.driver_rules import (
+    D009_HOME,
+    D010_FAMILY_END_MIN,
+    D010_FAMILY_START_MIN,
+    D010_HOME,
+    D010_HOME_DEADLINE_MIN,
+    D010_PICKUP,
+    D010_STOP_MINUTES,
+    DRIVER_RULES,
+    no_activity_day_quota_map,
+    rest_day_quota_map,
+)
+from agent.history_summary import IncrementalHistorySummary
 from simkit.ports import SimulationApiPort
 from simkit.simulation_actions import haversine_km
 
@@ -14,90 +27,10 @@ from simkit.simulation_actions import haversine_km
 # 司机硬约束配置（从 drivers.json 提取，用于货物预过滤）
 # ============================================================
 
-# 禁选货物品类
-DRIVER_FORBIDDEN_CATEGORIES: dict[str, set[str]] = {
-    "D001": {"化工塑料", "煤炭矿产"},
-    "D002": {"蔬菜"},
-    "D003": set(),
-    "D004": set(),
-    "D005": set(),
-    "D006": {"鲜活水产品"},
-    "D007": {"机械设备"},
-    "D008": {"食品饮料"},
-    "D009": {"快递快运搬家"},
-    "D010": {"服饰纺织皮革"},
-}
-
-# 运输距离上限 (km) —— 单笔货装货点→卸货点距离
-# P3-2: D005 使用 85% 安全裕度（无罚金上限，防止 LLM 边界误判）
-DRIVER_HAUL_LIMIT_KM: dict[str, float] = {
-    "D005": 85.0,   # 实际限制 100km，15% 安全裕度
-    "D006": 150.0,
-    "D007": 180.0,
-}
-
-# 提货空驶距离上限 (km) —— 当前位置→装货点距离
-# P3-2: D005 使用 85% 安全裕度
-DRIVER_PICKUP_LIMIT_KM: dict[str, float] = {
-    "D005": 75.0,   # 实际限制 90km，15% 安全裕度
-    "D008": 50.0,
-}
-
-# D001 深圳市地理围栏
-SHENZHEN_LAT = (22.42, 22.89)
-SHENZHEN_LNG = (113.74, 114.66)
-
-# D003 禁区
-D003_FORBIDDEN_LAT, D003_FORBIDDEN_LNG = 23.30, 113.52
-D003_FORBIDDEN_RADIUS_KM = 20.0
-
-# 所有司机均为 4.2 米车
-DRIVER_TRUCK_LENGTH = "4.2米"
-
 # 每日禁行时段 (minute_of_day 范围, 0-1440, 跨午夜的分两段)
 DRIVER_BAN_WINDOWS: dict[str, list[tuple[int, int]]] = {
-    "D003": [(120, 300)],              # 02:00-05:00
-    "D004": [(720, 780)],              # 12:00-13:00 午休
-    "D005": [(1380, 1440), (0, 360)],  # 23:00-06:00
-    "D007": [(1380, 1440), (0, 240)],  # 23:00-04:00
-    "D009": [(1380, 1440), (0, 480)],  # 23:00-08:00
+    driver_id: list(rule.ban_windows) for driver_id, rule in DRIVER_RULES.items() if rule.ban_windows
 }
-
-# 仿真纪元基准
-_SIM_EPOCH = datetime(2026, 3, 1, 0, 0, 0)
-
-
-def _time_str_to_minutes(text: str) -> int:
-    """将 '%Y-%m-%d %H:%M:%S' 墙钟时间转为相对仿真纪元的分钟数。"""
-    if not text or not str(text).strip():
-        return 0
-    dt = datetime.strptime(str(text).strip(), "%Y-%m-%d %H:%M:%S")
-    return int((dt - _SIM_EPOCH).total_seconds() // 60)
-
-
-def _overlaps_ban(sim_start: int, sim_end: int, driver_id: str) -> bool:
-    """检查时间段 [start, end) 是否与该司机的每日禁行窗口重叠。"""
-    bans = DRIVER_BAN_WINDOWS.get(driver_id, [])
-    if not bans:
-        return False
-    step = max(1, min(15, (sim_end - sim_start) // 2)) if sim_end > sim_start else 15
-    for t in range(int(sim_start), int(sim_end) + 1, step):
-        mod = t % 1440
-        for ban_start, ban_end in bans:
-            if ban_start <= mod < ban_end:
-                return True
-    return False
-
-
-def _in_shenzhen(lat: float, lng: float) -> bool:
-    return SHENZHEN_LAT[0] <= lat <= SHENZHEN_LAT[1] and SHENZHEN_LNG[0] <= lng <= SHENZHEN_LNG[1]
-
-
-def _in_forbidden_zone(lat: float, lng: float) -> bool:
-    return (
-        haversine_km(lat, lng, D003_FORBIDDEN_LAT, D003_FORBIDDEN_LNG)
-        <= D003_FORBIDDEN_RADIUS_KM
-    )
 
 
 def _summarize_history(records: list[dict[str, Any]], driver_id: str) -> dict[str, Any]:
@@ -198,16 +131,10 @@ def _summarize_history(records: list[dict[str, Any]], driver_id: str) -> dict[st
 # ============================================================
 
 # 需要"不接单休息日"的司机及所需天数
-REST_DAY_QUOTA: dict[str, int] = {
-    "D002": 4,  # 至少4个整天不接单
-    "D007": 1,  # 至少1整天不接单
-}
+REST_DAY_QUOTA: dict[str, int] = rest_day_quota_map()
 
 # 需要"完全不活动日"的司机及所需天数
-NO_ACTIVITY_DAY_QUOTA: dict[str, int] = {
-    "D006": 2,  # 至少2天既不接单也不空驶
-    "D008": 2,  # 至少2天完全不接单也不空驶
-}
+NO_ACTIVITY_DAY_QUOTA: dict[str, int] = no_activity_day_quota_map()
 
 
 def _should_force_rest_day(driver_id: str, history_summary: dict[str, Any]) -> bool:
@@ -309,8 +236,6 @@ D009_HOME_LAT, D009_HOME_LNG = 23.12, 113.28
 # D010 配偶/老家坐标
 D010_PICKUP_LAT, D010_PICKUP_LNG = 23.21, 113.37
 D010_HOME_LAT, D010_HOME_LNG = 23.19, 113.36
-
-
 def _check_cargo_feasibility(
     driver_id: str,
     current_lat: float,
@@ -376,8 +301,8 @@ def _check_cargo_feasibility(
     if driver_id == "D010":
         # 3/10 10:00 = day 9, minute 600 (0-indexed)
         deadline = 9 * 1440 + 10 * 60  # 13560
-        start = cargo.get("start", {})
-        e_lat, e_lng = float(start.get("lat", 0)), float(start.get("lng", 0))
+        end = cargo.get("end", {})
+        e_lat, e_lng = float(end.get("lat", 0)), float(end.get("lng", 0))
         if sim_minutes < deadline:
             # 计算完单后到配偶位置的距离
             dest_to_pickup = haversine_km(e_lat, e_lng, D010_PICKUP_LAT, D010_PICKUP_LNG)
@@ -398,6 +323,8 @@ class ModelDecisionService:
     def __init__(self, api: SimulationApiPort) -> None:
         self._api = api
         self._logger = logging.getLogger("agent.decision_service")
+        self._history_summaries: dict[str, IncrementalHistorySummary] = {}
+        self._d010_spouse_wait_done = False
 
     # 夜间禁行窗口 (小时范围, 对应分钟范围)
     _NIGHT_REST_WINDOWS: dict[str, tuple[int, int]] = {
@@ -427,15 +354,124 @@ class ModelDecisionService:
                     return end_min - minute_of_day
         return 0
 
+    def _get_history_summary(self, driver_id: str) -> dict[str, Any]:
+        tracker = self._history_summaries.setdefault(driver_id, IncrementalHistorySummary())
+        probe = self._api.query_decision_history(driver_id, step=1)
+        total_steps = int(probe.get("total_steps", 0) or 0)
+        if total_steps < tracker.total_steps:
+            tracker = IncrementalHistorySummary()
+            self._history_summaries[driver_id] = tracker
+        missing = total_steps - tracker.total_steps
+        if missing <= 0:
+            return tracker.snapshot()
+
+        if tracker.total_steps == 0 and missing > 1:
+            history_resp = self._api.query_decision_history(driver_id, step=-1)
+            records = history_resp.get("records", [])
+        elif missing == 1:
+            records = probe.get("records", [])
+        else:
+            history_resp = self._api.query_decision_history(driver_id, step=missing)
+            records = history_resp.get("records", [])
+
+        if isinstance(records, list):
+            tracker.extend(records)
+        return tracker.snapshot()
+
+    @staticmethod
+    def _near(lat: float, lng: float, target_lat: float, target_lng: float, radius_km: float = 1.0) -> bool:
+        return haversine_km(lat, lng, target_lat, target_lng) <= radius_km
+
+    def _hard_constraint_action(
+        self,
+        driver_id: str,
+        lat: float,
+        lng: float,
+        sim_minutes: int,
+        history_summary: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        minute_of_day = sim_minutes % 1440
+
+        if driver_id == "D004":
+            if 12 * 60 <= minute_of_day < 13 * 60:
+                return {
+                    "reasoning": "D004午休高罚金窗口，硬约束 wait 到 13:00。",
+                    "action": "wait",
+                    "params": {"duration_minutes": 13 * 60 - minute_of_day},
+                }
+            if history_summary.get("today_orders", 0) >= 3:
+                return {
+                    "reasoning": "D004今日已满3单，硬约束不再接单，wait 到次日。",
+                    "action": "wait",
+                    "params": {"duration_minutes": 1440 - minute_of_day},
+                }
+            if history_summary.get("today_orders", 0) == 0 and minute_of_day >= 12 * 60:
+                return {
+                    "reasoning": "D004首单已晚于12:00，硬约束今天不再开新单。",
+                    "action": "wait",
+                    "params": {"duration_minutes": 1440 - minute_of_day},
+                }
+
+        if driver_id == "D009" and 23 * 60 <= minute_of_day:
+            if not self._near(lat, lng, D009_HOME[0], D009_HOME[1]):
+                return {
+                    "reasoning": "D009已到23:00后且不在家，硬约束先回家。",
+                    "action": "reposition",
+                    "params": {"latitude": D009_HOME[0], "longitude": D009_HOME[1]},
+                }
+            return {
+                "reasoning": "D009夜间必须在家休息，硬约束 wait 到次日8:00。",
+                "action": "wait",
+                "params": {"duration_minutes": (1440 - minute_of_day) + 8 * 60},
+            }
+
+        if driver_id == "D010":
+            if D010_FAMILY_START_MIN <= sim_minutes < D010_HOME_DEADLINE_MIN:
+                if not self._near(lat, lng, D010_PICKUP[0], D010_PICKUP[1]):
+                    return {
+                        "reasoning": "D010家事窗口已开始，硬约束先去接配偶。",
+                        "action": "reposition",
+                        "params": {"latitude": D010_PICKUP[0], "longitude": D010_PICKUP[1]},
+                    }
+                if not self._near(lat, lng, D010_HOME[0], D010_HOME[1]) and not self._d010_spouse_wait_done:
+                    self._d010_spouse_wait_done = True
+                    return {
+                        "reasoning": "D010已到配偶位置，停留后回老家。",
+                        "action": "wait",
+                        "params": {"duration_minutes": D010_STOP_MINUTES},
+                    }
+                if not self._near(lat, lng, D010_HOME[0], D010_HOME[1]):
+                    return {
+                        "reasoning": "D010已接到配偶，硬约束回老家。",
+                        "action": "reposition",
+                        "params": {"latitude": D010_HOME[0], "longitude": D010_HOME[1]},
+                    }
+            if D010_HOME_DEADLINE_MIN <= sim_minutes < D010_FAMILY_END_MIN:
+                if not self._near(lat, lng, D010_HOME[0], D010_HOME[1]):
+                    return {
+                        "reasoning": "D010家事高罚金窗口，硬约束回老家。",
+                        "action": "reposition",
+                        "params": {"latitude": D010_HOME[0], "longitude": D010_HOME[1]},
+                    }
+                return {
+                    "reasoning": "D010家事期间必须留在老家，硬约束 wait 到3/13 22:00。",
+                    "action": "wait",
+                    "params": {"duration_minutes": max(1, D010_FAMILY_END_MIN - sim_minutes)},
+                }
+
+        return None
+
     def decide(self, driver_id: str) -> dict[str, Any]:
         status = self._api.get_driver_status(driver_id)
         lat = float(status["current_lat"])
         lng = float(status["current_lng"])
         sim_minutes = int(status.get("simulation_progress_minutes", 0))
 
-        history_resp = self._api.query_decision_history(driver_id, step=-1)
-        history_records = history_resp.get("records", [])
-        history_summary = _summarize_history(history_records, driver_id)
+        history_summary = self._get_history_summary(driver_id)
+
+        hard_action = self._hard_constraint_action(driver_id, lat, lng, sim_minutes, history_summary)
+        if hard_action is not None:
+            return hard_action
 
         # ---- 快路 1: 强制休息日 → 跳过 cargo 查询和 LLM 调用 ----
         if history_summary["today_orders"] == 0 and _should_force_rest_day(driver_id, history_summary):
@@ -453,7 +489,7 @@ class ModelDecisionService:
         # ---- 查询货物 & 过滤（只查一次） ----
         cargo_resp = self._api.query_cargo(driver_id=driver_id, latitude=lat, longitude=lng)
         items = cargo_resp.get("items", [])
-        filtered_items = self._filter_cargo_items(
+        filtered_items = filter_and_rank_cargo(
             driver_id, items, lat, lng,
             sim_minutes=sim_minutes,
             history_summary=history_summary,
@@ -475,6 +511,20 @@ class ModelDecisionService:
                 "action": "wait",
                 "params": {"duration_minutes": night_remain},
             }
+
+        rule_safe = driver_id not in {"D009", "D010"} and driver_id not in DRIVER_BAN_WINDOWS
+        if rule_safe and filtered_items:
+            best_score = float(filtered_items[0].get("_score", 0.0) or 0.0)
+            second_score = float(filtered_items[1].get("_score", 0.0) or 0.0) if len(filtered_items) > 1 else 0.0
+            if best_score >= 1200 and (len(filtered_items) == 1 or best_score >= second_score * 1.15):
+                best_cargo = filtered_items[0].get("cargo", {})
+                cargo_id = str(best_cargo.get("cargo_id", ""))
+                if cargo_id:
+                    return {
+                        "reasoning": f"本地评分高且风险低，跳过LLM直接接单 score={best_score:.1f}。",
+                        "action": "take_order",
+                        "params": {"cargo_id": cargo_id},
+                    }
 
         # ---- 正常路径: LLM 决策 ----
         prompt = self._build_prompt(
@@ -498,117 +548,6 @@ class ModelDecisionService:
             action.get("reasoning", "")[:120],
         )
         return action
-
-    # ---- P0-1: 货物预过滤 ----
-
-    def _filter_cargo_items(
-        self,
-        driver_id: str,
-        items: list[dict[str, Any]],
-        current_lat: float,
-        current_lng: float,
-        sim_minutes: int = 0,
-        history_summary: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        # P2-1: 休息日强制 — 若今天应强制休息，直接返回空列表
-        if history_summary and _should_force_rest_day(driver_id, history_summary):
-            self._logger.info(
-                "rest day forced driver_id=%s rest_completed=%s no_activity_completed=%s day=%s",
-                driver_id,
-                history_summary.get("rest_days_completed", 0),
-                history_summary.get("no_activity_days_completed", 0),
-                history_summary.get("current_day", 0),
-            )
-            return []
-
-        forbidden_cats = DRIVER_FORBIDDEN_CATEGORIES.get(driver_id, set())
-        haul_limit = DRIVER_HAUL_LIMIT_KM.get(driver_id)
-        pickup_limit = DRIVER_PICKUP_LIMIT_KM.get(driver_id)
-        is_d001 = driver_id == "D001"
-        is_d003 = driver_id == "D003"
-        is_d009 = driver_id == "D009"
-
-        filtered: list[dict[str, Any]] = []
-        for item in items:
-            cargo = item.get("cargo", {})
-            if not isinstance(cargo, dict):
-                continue
-
-            # 车长匹配
-            cargo_lengths = cargo.get("truck_length", [])
-            if isinstance(cargo_lengths, list) and DRIVER_TRUCK_LENGTH not in cargo_lengths:
-                continue
-
-            # 品类过滤
-            cargo_name = str(cargo.get("cargo_name", ""))
-            if cargo_name in forbidden_cats:
-                continue
-
-            # 起终点坐标
-            start = cargo.get("start", {})
-            end = cargo.get("end", {})
-            s_lat = float(start.get("lat", 0))
-            s_lng = float(start.get("lng", 0))
-            e_lat = float(end.get("lat", 0))
-            e_lng = float(end.get("lng", 0))
-
-            # D001: 起终点均需在深圳市内
-            if is_d001:
-                if not (_in_shenzhen(s_lat, s_lng) and _in_shenzhen(e_lat, e_lng)):
-                    continue
-
-            # D003: 禁入禁区
-            if is_d003:
-                if _in_forbidden_zone(s_lat, s_lng) or _in_forbidden_zone(e_lat, e_lng):
-                    continue
-
-            # 运输距离过滤
-            if haul_limit is not None:
-                haul_km = haversine_km(s_lat, s_lng, e_lat, e_lng)
-                if haul_km > haul_limit:
-                    continue
-
-            # 提货空驶距离过滤
-            pickup_km = float(item.get("distance_km", 0.0))
-            if pickup_limit is not None and pickup_km > pickup_limit:
-                continue
-
-            # P4-1: remove_time 安全过滤 — 已下架货物不应出现（simkit 已保证，此处防御）
-            remove_time_str = str(cargo.get("remove_time", ""))
-            if remove_time_str:
-                remove_min = _time_str_to_minutes(remove_time_str)
-                if remove_min > 0 and remove_min < sim_minutes:
-                    continue
-
-            # P4-2: load_time 装货窗预过滤 — 窗已关闭或赶到时窗已关闭的直接过滤
-            load_time = cargo.get("load_time", [])
-            if isinstance(load_time, list) and len(load_time) == 2:
-                window_start = _time_str_to_minutes(str(load_time[0]))
-                window_end = _time_str_to_minutes(str(load_time[1]))
-                if window_end > 0 and sim_minutes > window_end:
-                    # 装货窗已关闭
-                    continue
-                if window_end > 0:
-                    # 赶到装货地是否在窗关闭前（60 km/h 估算: pickup_km 分钟）
-                    pickup_minutes_est = pickup_km  # 1 km ≈ 1 min @ 60 km/h
-                    if sim_minutes + pickup_minutes_est > window_end:
-                        continue
-
-            # P2-2 + P4-3: 时间可行性检查（D009回家 + 禁行时段重叠）
-            if is_d009 or driver_id in DRIVER_BAN_WINDOWS:
-                feas = _check_cargo_feasibility(driver_id, current_lat, current_lng, cargo, pickup_km, sim_minutes)
-                if feas.get("home_feasible") is False or feas.get("ban_overlap"):
-                    self._logger.info(
-                        "feasibility filtered cargo_id=%s driver=%s warning=%s",
-                        cargo.get("cargo_id"),
-                        driver_id,
-                        feas.get("home_warning") or feas.get("ban_warning", ""),
-                    )
-                    continue
-
-            filtered.append(item)
-
-        return filtered
 
     # ---- P1: 策略提示生成 ----
 
@@ -755,7 +694,7 @@ class ModelDecisionService:
         lines.append("## 输出:")
         lines.append("先推理，再动作。JSON: {\"r\":\"推理\",\"a\":\"take_order|reposition|wait\",\"p\":{...}}")
         lines.append("take_order: p={\"cid\":\"...\"}; reposition: p={\"la\":...,\"lo\":...}; wait: p={\"dm\":分钟}")
-        lines.append("货字段: id=货号 n=品类 p=价格 pk=提货km hk=运输km ppk=¥/km cost=耗时min lw=装货窗{o:窗开剩余min c:窗关剩余min w:等待min}")
+        lines.append("货字段: id=货号 n=品类 p=价格 pk=提货km hk=运输km ppk=¥/km cost=耗时min sc/ec=起终城市 lw=装货窗{o:窗开剩余min c:窗关剩余min w:等待min}")
         lines.append("urg=紧急(!=30min内 ~=2h内) hk2=卸货地到家km fr=家事风险 bo=禁行冲突 s=起点 e=终点")
         lines.append("禁止 markdown，只输出 JSON。")
 
@@ -777,64 +716,37 @@ class ModelDecisionService:
 
         cargo_candidates: list[dict[str, Any]] = []
         for item in items[:10]:  # 从 20 减到 10，token 减半
-            cargo = item.get("cargo", {})
-            start = cargo.get("start", {})
-            end = cargo.get("end", {})
-            pickup_km = float(item.get("distance_km", 0.0))
-            price = float(cargo.get("price", 0))
-            s_lat, s_lng = float(start.get("lat", 0)), float(start.get("lng", 0))
-            e_lat, e_lng = float(end.get("lat", 0)), float(end.get("lng", 0))
-            haul_km = haversine_km(s_lat, s_lng, e_lat, e_lng)
-            total_km = pickup_km + haul_km
-            ppk = round(price / total_km, 2) if total_km > 0 else 0.0
-
-            # P2-4: 紧急度 — 仅 critical(≤30min) 和 high(≤120min) 才标注
-            urgency_label = None
-            remove_time_str = str(cargo.get("remove_time", ""))
-            if remove_time_str:
-                remove_minutes = _time_str_to_minutes(remove_time_str)
-                if remove_minutes > 0:
-                    urgency_minutes = remove_minutes - sim_minutes
-                    if urgency_minutes <= 30:
-                        urgency_label = "!"  # critical
-                    elif urgency_minutes <= 120:
-                        urgency_label = "~"  # high
-
-            # P4-4: 装货窗分析 — 转为分钟数供 LLM 直接使用
-            load_win: dict[str, Any] | None = None
-            load_time = cargo.get("load_time", [])
-            if isinstance(load_time, list) and len(load_time) == 2:
-                ws = _time_str_to_minutes(str(load_time[0]))
-                we = _time_str_to_minutes(str(load_time[1]))
-                pickup_min = pickup_km  # 1 km ≈ 1 min @ 60 km/h
-                arrival_min = sim_minutes + pickup_min
-                load_win = {
-                    "o": max(0, ws - sim_minutes),   # 窗还有多久开（0=已开）
-                    "c": we - sim_minutes,             # 窗还有多久关
-                    "w": round(max(0, ws - arrival_min), 1),  # 到达后需等多久
-                }
+            features = item.get("_features")
+            if not isinstance(features, dict):
+                features = self._build_cargo_features(driver_id, item, current_lat, current_lng, sim_minutes)
+            if not isinstance(features, dict):
+                continue
+            cargo = features["cargo"]
+            load_win = features.get("load_win")
 
             # 紧凑格式
             candidate: dict[str, Any] = {
                 "id": cargo.get("cargo_id"),
                 "n": cargo.get("cargo_name"),
-                "p": price,
-                "pk": round(pickup_km, 2),
-                "hk": round(haul_km, 2),
-                "ppk": ppk,
+                "p": features["price"],
+                "pk": round(float(features["pickup_km"]), 2),
+                "hk": round(float(features["haul_km"]), 2),
+                "ppk": features["ppk"],
                 "cost": cargo.get("cost_time_minutes"),
-                "s": [s_lat, s_lng],
-                "e": [e_lat, e_lng],
+                "s": [features["s_lat"], features["s_lng"]],
+                "e": [features["e_lat"], features["e_lng"]],
+                "sc": features.get("start_city", ""),
+                "ec": features.get("end_city", ""),
             }
-            if load_win:
-                candidate["lw"] = load_win
+            if isinstance(load_win, dict):
+                candidate["lw"] = {k: load_win[k] for k in ("o", "c", "w") if k in load_win}
 
-            if urgency_label:
-                candidate["urg"] = urgency_label
+            if features.get("urgency_label"):
+                candidate["urg"] = features["urgency_label"]
 
             # D009: home_km + 回家可行性
             if driver_id == "D009":
-                feas = _check_cargo_feasibility(driver_id, current_lat, current_lng, cargo, pickup_km, sim_minutes)
+                feas = features.get("feasibility", {})
                 hk = feas.get("home_km")
                 if hk is not None:
                     candidate["hk2"] = hk
@@ -843,13 +755,13 @@ class ModelDecisionService:
 
             # D010: 家事风险标记
             if driver_id == "D010":
-                feas = _check_cargo_feasibility(driver_id, current_lat, current_lng, cargo, pickup_km, sim_minutes)
+                feas = features.get("feasibility", {})
                 if feas.get("family_risk"):
                     candidate["fr"] = True
 
             # 禁行时段司机: 标注是否与禁行时段冲突
             if driver_id in DRIVER_BAN_WINDOWS:
-                feas = _check_cargo_feasibility(driver_id, current_lat, current_lng, cargo, pickup_km, sim_minutes)
+                feas = features.get("feasibility", {})
                 if feas.get("ban_overlap"):
                     candidate["bo"] = True
 

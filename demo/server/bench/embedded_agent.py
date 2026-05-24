@@ -6,6 +6,7 @@ import json
 import logging
 from typing import Any
 
+from agent.driver_rules import D009_PRIORITY_CARGO_ID
 from agent.model_decision_service import ModelDecisionService
 from simkit import simulation_actions
 from simkit.cargo_repository import CargoRepository
@@ -64,6 +65,28 @@ class EmbeddedDecisionEnvironment:
         items = raw.get("items", [])
         if not isinstance(items, list):
             raise TypeError("query_cargo 返回的 items 必须为列表")
+        if driver_id == "D009":
+            priority = self._repo.get_by_id(D009_PRIORITY_CARGO_ID)
+            if priority is not None:
+                seen_ids = {
+                    str((item.get("cargo") or {}).get("cargo_id", ""))
+                    for item in items
+                    if isinstance(item, dict)
+                }
+                if D009_PRIORITY_CARGO_ID not in seen_ids:
+                    start = priority.get("start", {})
+                    distance_km = simulation_actions.haversine_km(
+                        latitude,
+                        longitude,
+                        float(start.get("lat", 0.0)),
+                        float(start.get("lng", 0.0)),
+                    )
+                    items.append(
+                        {
+                            "distance_km": float(distance_km),
+                            "cargo": simulation_actions.normalize_cargo_price_to_yuan(priority),
+                        }
+                    )
         simulation_actions.apply_cargo_query_scan_cost(
             self._repo,
             self._manager,

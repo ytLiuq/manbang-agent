@@ -16,6 +16,7 @@ class CargoRepository:
 
     __slots__ = (
         "_path",
+        "_cached_pending",
         "_pending",
         "_pending_cursor",
         "_online",
@@ -31,6 +32,7 @@ class CargoRepository:
 
     def __init__(self, dataset_path: Path, earth_radius_km: float = 6371.0) -> None:
         self._path = dataset_path
+        self._cached_pending: tuple[tuple[int, int, str, dict[str, Any]], ...] | None = None
         self._pending: list[tuple[int, int, str, dict[str, Any]]] = []
         self._pending_cursor = 0
         self._online: dict[str, tuple[int, dict[str, Any]]] = {}
@@ -48,6 +50,16 @@ class CargoRepository:
         return (len(self._pending) - self._pending_cursor) + len(self._online)
 
     def load(self) -> None:
+        if self._cached_pending is not None:
+            self._pending = list(self._cached_pending)
+            self._pending_cursor = 0
+            self._online = {}
+            self._online_expire_heap = []
+            self._current_time_minutes = 0
+            self._online_dirty = True
+            self._rebuild_online_cache_if_needed()
+            self.sync_time_minutes(0)
+            return
         if not self._path.is_file():
             raise FileNotFoundError(f"货源文件不存在: {self._path}")
         pending: list[tuple[int, int, str, dict[str, Any]]] = []
@@ -74,7 +86,8 @@ class CargoRepository:
                 pending.append((create_minutes, remove_minutes, cargo_id, obj))
 
         pending.sort(key=lambda item: item[0])
-        self._pending = pending
+        self._cached_pending = tuple(pending)
+        self._pending = list(self._cached_pending)
         self._pending_cursor = 0
         self._online = {}
         self._online_expire_heap = []
