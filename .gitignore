@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+
+# Local runtime/config outputs
+demo/results/
+demo/server/config/config.json
+
+# Competition data is provided by the organizer and cargo_dataset exceeds GitHub's file size limit.
+demo/server/data/cargo_dataset.jsonl
